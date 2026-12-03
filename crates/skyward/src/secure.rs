@@ -63,6 +63,31 @@ const RECOVERY_LABELS: &str = "/system/etc/selinux";
 const HARDWARE_DRIVER: &str = "/dev/hwbinder";
 const HARDWARE_DRIVER_NODE: &str = "/dev/binderfs/hwbinder";
 
+/// Bring up Binder on recoveries whose init did not mount it.
+pub fn prepare_binder() -> Result<()> {
+    let at = Path::new("/dev/binderfs");
+    if !skyward_block::mount::is_mount_point(at)? {
+        fs::create_dir_all(at).context("make /dev/binderfs")?;
+        skyward_block::mount::mount(Path::new("binder"), at, "binder", &[])?;
+    }
+    for name in ["binder", "hwbinder", "vndbinder"] {
+        let node = at.join(name);
+        ensure!(fs::metadata(&node).with_context(|| format!("open {}", node.display()))?.file_type().is_char_device(),
+            "{} is not a character device", node.display());
+        let path = Path::new("/dev").join(name);
+        if !path.exists() {
+            match fs::read_link(&path) {
+                Ok(target) => ensure!(target == node, "{} points to {}", path.display(), target.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::os::unix::fs::symlink(&node, &path)?,
+                Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+            }
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666))
+            .with_context(|| format!("set Binder device permissions on {}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// The directory for those services is itself one of them, and it turns
 /// itself off when the running system does not describe it.
 const HARDWARE_DIRECTORY: &str = "android.hidl.manager@1.2::IServiceManager/default";
@@ -86,6 +111,33 @@ const RECOVERY_MANIFEST: &str = "/system/etc/vintf/manifest.xml";
 ///
 /// `wanted` names the hardware services that will be asked for.
 pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
+    prepare_bootstrap_linker()?;
+    let driver = Path::new(HARDWARE_DRIVER);
+    if !driver.exists() {
+        std::os::unix::fs::symlink(HARDWARE_DRIVER_NODE, driver)
+            .with_context(|| format!("point {HARDWARE_DRIVER} at {HARDWARE_DRIVER_NODE}"))?;
+    }
+    // Both service directories and the HALs run under their original users.
+    fs::set_permissions(driver, fs::Permissions::from_mode(0o666))
+        .with_context(|| format!("open {HARDWARE_DRIVER} to every program"))?;
+    let from = Path::new(SERVICE_LABELS);
+    let into = Path::new(RECOVERY_LABELS).join(from.file_name().expect("a named file"));
+    fs::create_dir_all(RECOVERY_LABELS).with_context(|| format!("make {RECOVERY_LABELS}"))?;
+    fs::set_permissions(RECOVERY_LABELS, fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("open {RECOVERY_LABELS} to every user"))?;
+    fs::copy(from, &into).with_context(|| format!("copy {} to {}", from.display(), into.display()))?;
+    let manifest = Path::new(RECOVERY_MANIFEST);
+    let parent = manifest.parent().expect("manifest has a parent");
+    fs::create_dir_all(parent).with_context(|| format!("make {}", parent.display()))?;
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
+    fs::write(manifest, describe_hardware(wanted)?).with_context(|| format!("write {RECOVERY_MANIFEST}"))?;
+    fs::set_permissions(RECOVERY_MANIFEST, fs::Permissions::from_mode(0o644))
+        .with_context(|| format!("let every user read {RECOVERY_MANIFEST}"))?;
+    skyward_sys::set_prop(DIRECTORY_OFF, "false")?;
+    Ok(())
+}
+
+fn prepare_bootstrap_linker() -> Result<()> {
     // A loader and the lowest libraries are built together and agree
     // between them on how a program's own storage is laid out, so the
     // installed system's programs are loaded by the installed system's
@@ -99,69 +151,20 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
     // scripts name: as the system's own folder is, it is open to all.
     fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .with_context(|| format!("open {} to every user", dir.display()))?;
-    if loader.exists() {
+    if fs::read_link(loader).is_ok_and(|target| target == from) {
+        return Ok(());
+    }
+    if fs::symlink_metadata(loader).is_ok() {
         fs::remove_file(loader).with_context(|| format!("take away {}", loader.display()))?;
     }
     std::os::unix::fs::symlink(&from, loader).with_context(|| format!("point {} at {}", loader.display(), from.display()))?;
-    let driver = Path::new(HARDWARE_DRIVER);
-    if !driver.exists() {
-        std::os::unix::fs::symlink(HARDWARE_DRIVER_NODE, driver)
-            .with_context(|| format!("point {HARDWARE_DRIVER} at {HARDWARE_DRIVER_NODE}"))?;
-    }
-    // The system's own init opens the driver to every program, as it does
-    // /dev/binder; a recovery's, which uses none of it, leaves it root's
-    // alone, and the directory and the services that register with it run
-    // as the users their init scripts name.
-    fs::set_permissions(driver, std::os::unix::fs::PermissionsExt::from_mode(0o666))
-        .with_context(|| format!("open {HARDWARE_DRIVER} to every program"))?;
-    let from = Path::new(SERVICE_LABELS);
-    let into = Path::new(RECOVERY_LABELS).join(from.file_name().expect("a named file"));
-    fs::create_dir_all(RECOVERY_LABELS).with_context(|| format!("make {RECOVERY_LABELS}"))?;
-    // The directory reads both of these as the user its init script names,
-    // and what the recovery makes under its own umask is root's alone: they
-    // are given the modes the system's own copies have.
-    fs::set_permissions(RECOVERY_LABELS, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .with_context(|| format!("open {RECOVERY_LABELS} to every user"))?;
-    fs::copy(from, &into).with_context(|| format!("copy {} to {}", from.display(), into.display()))?;
-    let manifest = Path::new(RECOVERY_MANIFEST);
-    let dir = manifest.parent().expect("the manifest is in a directory");
-    fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).with_context(|| format!("open {}", dir.display()))?;
-    fs::write(manifest, describe_hardware(wanted)?).with_context(|| format!("write {RECOVERY_MANIFEST}"))?;
-    fs::set_permissions(RECOVERY_MANIFEST, std::os::unix::fs::PermissionsExt::from_mode(0o644))
-        .with_context(|| format!("let every user read {RECOVERY_MANIFEST}"))?;
-    // The directory turns itself off when it cannot find its own
-    // description, and a run of it before this was written may have left
-    // that behind.
-    skyward_sys::set_prop(DIRECTORY_OFF, "false")?;
     Ok(())
 }
 
-/// The installed system's dynamic linker and Bionic libraries.
 pub fn installed_runtime() -> Result<PathBuf> {
     bundle(RUNTIME_BUNDLE)?
         .filter(|at| at.join(BUNDLE_LOADER).is_file())
-        .with_context(|| format!("the installed system carries no {RUNTIME_BUNDLE}, which holds the loader its own programs ask for"))
-}
-
-/// Expose the Binder devices when the stock recovery's init left them out.
-pub fn mount_binder_drivers() -> Result<()> {
-    let at = Path::new("/dev/binderfs");
-    if !skyward_block::mount::is_mount_point(at)? {
-        fs::create_dir_all(at).context("make /dev/binderfs")?;
-        skyward_block::mount::mount(Path::new("binder"), at, "binder", &["stats=global".to_owned()])?;
-    }
-    for name in ["binder", "hwbinder", "vndbinder"] {
-        let node = at.join(name);
-        ensure!(fs::metadata(&node).with_context(|| format!("open {}", node.display()))?.file_type().is_char_device(),
-            "{} is not a Binder device", node.display());
-        let link = Path::new("/dev").join(name);
-        if !link.exists() {
-            std::os::unix::fs::symlink(&node, &link).with_context(|| format!("point {} at {}", link.display(), node.display()))?;
-        }
-        fs::set_permissions(&node, fs::Permissions::from_mode(0o666)).with_context(|| format!("open {} to every program", node.display()))?;
-    }
-    Ok(())
+        .with_context(|| format!("the installed system carries no {RUNTIME_BUNDLE} with its linker"))
 }
 
 /// The description a recovery offers of the hardware services that will be
@@ -257,6 +260,37 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
     fs::write(&to, skyward_programs::description::offering(&untold)?).with_context(|| format!("write {}", to.display()))?;
     fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o644)).with_context(|| format!("let every user read {}", to.display()))?;
     let rewritten = say_framework(into)?;
+    if !Path::new(DIRECTORY_PROGRAM).is_file() {
+        fs::write(skyward_binder::parcel::INSTALLED_BINDER, "")?;
+        if crate::services::reachable() {
+            return Ok(());
+        }
+        prepare_bootstrap_linker()?;
+        let labels = Path::new(RECOVERY_LABELS);
+        fs::create_dir_all(labels)?;
+        fs::set_permissions(labels, fs::Permissions::from_mode(0o755))?;
+        let contexts = labels.join("plat_service_contexts");
+        fs::copy("/mnt/system/system/etc/selinux/plat_service_contexts", &contexts)
+            .context("copy the installed service manager's SELinux labels")?;
+        fs::set_permissions(&contexts, fs::Permissions::from_mode(0o644))?;
+        let program = skyward_config::Service {
+            path: "/mnt/system/system/bin/servicemanager".into(),
+            args: Vec::new(),
+            libraries: ["/apex/com.android.runtime/lib64/bionic", "/mnt/system/system/lib64/bootstrap", "/mnt/system/system/lib64"]
+                .map(str::to_string).to_vec(),
+            oneshot: false,
+            ready_property: Some("servicemanager.ready".into()),
+            ready_service: None,
+            registers: Vec::new(),
+            ready_hardware_service: None,
+            when: None,
+            user: Some("system".into()),
+            groups: ["system".into(), "readproc".into()].to_vec(),
+            capabilities: Vec::new(),
+        };
+        crate::services::start(&[program.into()], None)?;
+        return Ok(());
+    }
     // The directory reads the descriptions once and keeps to them, so one
     // that read them before these were written has to start again to see
     // these. One an earlier run of the recovery service had start again

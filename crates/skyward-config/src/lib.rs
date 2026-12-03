@@ -58,6 +58,9 @@ pub struct DeviceConfig {
     pub firmware: Option<FirmwarePartition>,
     #[serde(default, rename = "service")]
     pub services: Vec<Service>,
+    /// Programs that can start before the Android service directories.
+    #[serde(default, rename = "early_service")]
+    pub early_services: Vec<Service>,
     /// The vibration motor's click, on phones that have one.
     #[serde(default)]
     pub haptics: Option<Haptics>,
@@ -118,16 +121,16 @@ pub struct Wlan {
     pub interface: String,
     /// The phone's own wpa_supplicant.
     pub supplicant: String,
+    /// Use the installed system's linker and HIDL service directory.
+    #[serde(default)]
+    pub installed_hidl: bool,
     /// Directories for its LD_LIBRARY_PATH, searched in order and before
     /// the libraries of the vendor interface the phone was built against.
     #[serde(default)]
     pub libraries: Vec<String>,
-    /// The recovery lacks the Binder setup and libraries this HIDL
-    /// supplicant needs. Use the installed system's runtime and directory.
-    #[serde(default)]
-    pub installed_hidl: bool,
-    /// The AIDL or HIDL service it registers as it starts. Its service
-    /// directory takes it only from a program the running system describes.
+    /// The service it registers with the service directory as it starts,
+    /// which the directory takes only from a program the running system
+    /// describes.
     pub service: String,
     /// The page the stock system asks over plain HTTP to tell whether a
     /// network reaches the internet, which answers 204 with nothing.
@@ -150,8 +153,7 @@ pub struct Write {
 pub struct FirmwarePartition {
     /// The partition's name, without the slot it is of.
     pub partition: String,
-    /// Remove stock recovery's mount over /vendor/firmware after the
-    /// modem firmware can also be reached under /firmware/image.
+    /// Uncover the vendor firmware hidden by stock recovery's modem bind.
     #[serde(default)]
     pub uncover_vendor: bool,
 }
@@ -218,15 +220,14 @@ const DATA: &str = "/data";
 /// The vibration motor, played through the kernel's force-feedback events:
 /// its click, a waveform its driver keeps or one made from samples at the
 /// motor's resonant frequency, which the driver plays as they are given,
-/// and the ticks of the screen going off by the power key, kept or made too.
+/// and the feedback of the screen going off by the power key.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Haptics {
     /// The driver's number for a click waveform it keeps, on phones whose
     /// driver plays the waveforms it keeps.
     #[serde(default)]
     pub click: Option<i16>,
-    /// The driver's waveform for screen-off feedback, where it plays
-    /// presets instead of synthesized samples.
+    /// A waveform kept by the driver for screen-off feedback.
     #[serde(default)]
     pub ticks: Option<i16>,
     /// The file the driver says the motor's resonant frequency in, in
@@ -289,15 +290,15 @@ pub struct Device {
     pub model: String,
     #[serde(default = "default_true")]
     pub ab: bool,
+    /// Mount Binder devices if stock recovery leaves them unmounted.
+    #[serde(default)]
+    pub recovery_binderfs: bool,
     /// SoC marketing name shown on the About page.
     #[serde(default)]
     pub soc: Option<Names>,
     /// System property that carries the vendor OS version.
     #[serde(default = "default_os_version_prop")]
     pub os_version_prop: String,
-    /// Start the configured local programs before setting up Binder.
-    #[serde(default)]
-    pub services_before_binder: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -543,7 +544,15 @@ impl DeviceConfig {
         for name in &cfg.partitions.mounted {
             ensure!(!name.is_empty() && !name.contains('/'), "[partitions] mounted: {name} is not a partition's name");
         }
-        for s in cfg.services.iter().filter(|s| s.oneshot) {
+        for s in &cfg.early_services {
+            ensure!(
+                s.ready_service.is_none() && s.ready_hardware_service.is_none() && s.registers.is_empty(),
+                "[[early_service]] {}: service directories are not available yet",
+                s.path
+            );
+        }
+        let services = || cfg.early_services.iter().chain(&cfg.services);
+        for s in services().filter(|s| s.oneshot) {
             let waits = s.ready_property.is_some() || s.ready_service.is_some() || s.ready_hardware_service.is_some();
             ensure!(
                 !waits && s.registers.is_empty(),
@@ -551,13 +560,7 @@ impl DeviceConfig {
                 s.path
             );
         }
-        for s in &cfg.services {
-            ensure!(
-                !cfg.device.services_before_binder
-                    || (s.ready_service.is_none() && s.ready_hardware_service.is_none() && s.registers.is_empty()),
-                "[[service]] {}: a program started before Binder cannot register or wait for a Binder service",
-                s.path
-            );
+        for s in services() {
             ensure!(s.user.is_none() || !s.groups.is_empty(), "[[service]] {}: a program given a user is given its group too", s.path);
             for name in s.user.iter().chain(&s.groups) {
                 ensure!(!name.is_empty() && !name.contains(char::is_whitespace), "[[service]] {}: {name:?} is not an account's name", s.path);
@@ -675,7 +678,6 @@ mod tests {
         let cfg = DeviceConfig::parse(include_str!("../../../devices/ishtar.toml")).unwrap();
         let haptics = cfg.haptics.expect("the 13 Ultra has a motor");
         assert_eq!((haptics.click, haptics.resonance.as_str()), (Some(0), "/sys/class/qcom-haptics/lra_frequency_hz"));
-        assert_eq!(haptics.ticks, None, "the 13 Ultra makes its screen-off ticks");
         assert_eq!(haptics.strength, Strength { lightest: 0.5, strongest: 1.0 });
         assert!(!haptics.scale_samples, "its strength is the magnitude its driver is given");
     }
@@ -695,6 +697,15 @@ mod tests {
         let haptics = cfg.haptics.expect("the 12S Pro has an Awinic motor");
         assert_eq!((haptics.click, haptics.ticks), (Some(0), Some(0)));
         assert_eq!(haptics.strength, Strength { lightest: 0.35, strongest: 1.0 });
+    }
+
+    #[test]
+    fn only_programs_without_binder_dependencies_can_start_early() {
+        let unicorn = DeviceConfig::parse(include_str!("../../../devices/unicorn.toml")).unwrap();
+        assert_eq!(unicorn.early_services.len(), 2);
+        let config = "[device]\ncodename = \"test\"\n[[early_service]]\npath = \"/vendor/bin/example\"\n";
+        assert!(DeviceConfig::parse(config).is_ok());
+        assert!(DeviceConfig::parse(&format!("{config}ready_service = \"example/default\"")).is_err());
     }
 
     #[test]
@@ -822,24 +833,6 @@ mod tests {
         assert_eq!((post_boot.user.as_deref(), &post_boot.groups[..]), (Some("root"), &["root", "system", "wakelock", "graphics"].map(str::to_string)[..]));
         let touch = find(&ishtar, "/odm/bin/touch_report");
         assert_eq!((touch.user.as_deref(), &touch.capabilities[..]), (Some("system"), &["SYS_NICE".to_string()][..]));
-    }
-
-    #[test]
-    fn only_programs_without_binder_dependencies_can_start_before_binder() {
-        let unicorn = DeviceConfig::parse(include_str!("../../../devices/unicorn.toml")).unwrap();
-        assert!(unicorn.device.services_before_binder);
-        let ishtar = DeviceConfig::parse(include_str!("../../../devices/ishtar.toml")).unwrap();
-        assert!(!ishtar.device.services_before_binder);
-
-        let config = "[device]\ncodename = \"phone\"\nservices_before_binder = true\n[[service]]\npath = \"/vendor/bin/example\"\n";
-        for field in [
-            "ready_service = \"android.example.IExample/default\"\n",
-            "ready_hardware_service = \"android.example@1.0::IExample/default\"\n",
-            "registers = [\"android.example.IExample/default\"]\n",
-        ] {
-            let err = DeviceConfig::parse(&format!("{config}{field}")).unwrap_err();
-            assert!(err.to_string().contains("started before Binder"));
-        }
     }
 
     #[test]

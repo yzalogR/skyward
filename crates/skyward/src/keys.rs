@@ -120,9 +120,16 @@ fn drive(driver: &Driver, modules: &[PathBuf]) -> Result<()> {
 /// own services have registered and before the weaver that reaches its
 /// secure element through it starts. Each program names every folder its
 /// libraries are looked for in.
-pub fn start(steps: &[Step], modules: &[PathBuf]) -> Result<()> {
+pub fn start(steps: &[Step], modules: &[PathBuf], installed_binder: bool) -> Result<()> {
     for step in steps {
         match step {
+            Step::Start(program) if installed_binder && program.service.ready_service.is_some() => {
+                // AIDL services need libbinder_ndk and libbinder from the same
+                // system. The older recovery and VNDK still supply vendor ABIs.
+                let mut program = program.as_ref().clone();
+                program.service.libraries.insert(0, "/mnt/system/system/lib64".into());
+                crate::services::start(&[program], None)?;
+            }
             Step::Start(program) => crate::services::start(std::slice::from_ref(program.as_ref()), None)?,
             Step::Drive(driver) => drive(driver, modules)?,
             Step::ServeElements => {

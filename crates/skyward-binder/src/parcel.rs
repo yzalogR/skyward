@@ -4,6 +4,8 @@ use anyhow::{bail, Context, Result};
 /// on it: it tells apart the copies of libbinder a phone carries, and the one
 /// the recovery's own programs are built from is the recovery copy.
 const HEADER: i32 = i32::from_be_bytes(*b"RECO");
+#[cfg(target_os = "android")]
+pub const INSTALLED_BINDER: &str = "/skyward/run/installed-binder";
 
 /// Strict mode gathers violations rather than acting on them; a caller with
 /// no policy of its own still sets that bit.
@@ -76,7 +78,11 @@ impl Parcel {
         let mut p = Parcel::default();
         p.i32(STRICT_MODE_PENALTY_GATHER);
         p.i32(UNSET_WORK_SOURCE);
-        p.i32(HEADER);
+        #[cfg(target_os = "android")]
+        let header = if std::path::Path::new(INSTALLED_BINDER).exists() { i32::from_be_bytes(*b"SYST") } else { HEADER };
+        #[cfg(not(target_os = "android"))]
+        let header = HEADER;
+        p.i32(header);
         p.string(interface);
         p
     }

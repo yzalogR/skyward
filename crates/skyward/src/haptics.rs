@@ -61,8 +61,7 @@ impl Haptics {
         let hz = resonance(&cfg.resonance)?;
         let click = cfg.click.map_or_else(|| Click::Samples { data: made(hz), rate: RATE }, Click::Kept);
         let ticks = cfg.ticks.map_or_else(|| Click::Samples { data: ticks(hz), rate: TICKS_RATE }, Click::Kept);
-        let describe = |waveform: Option<i16>| waveform.map_or_else(|| format!("samples at {hz} Hz"), |id| format!("waveform {id}"));
-        eprintln!("haptics {}: click uses {}, screen-off feedback uses {}", path.display(), describe(cfg.click), describe(cfg.ticks));
+        eprintln!("haptics {}: resonance {hz} Hz, click waveform {:?}, screen-off waveform {:?}", path.display(), cfg.click, cfg.ticks);
         Ok(Haptics { dev, click, ticks, strength: cfg.strength, scale_samples: cfg.scale_samples, playing: Arc::new(Mutex::new(None)), clicks: 0 })
     }
 
